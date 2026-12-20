@@ -70,8 +70,12 @@ def core_binary():
     return str(configured or resources_dir() / 'sidecar/mihomo-smart')
 
 
-def child_options():
-    return {'creationflags': subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
+def child_options(*, detached=False):
+    if not IS_WINDOWS:
+        return {}
+    # CREATE_NO_WINDOW still starts conhost. Windows PowerShell needs it for stdout.
+    flags = subprocess.DETACHED_PROCESS if detached else subprocess.CREATE_NO_WINDOW
+    return {'creationflags': flags}
 
 
 @contextlib.contextmanager
@@ -148,14 +152,14 @@ def yaml_load(text):
     code = "const fs=require('node:fs'),y=require(process.argv[1]);process.stdout.write(JSON.stringify(y.load(fs.readFileSync(0,'utf8'))));"
     return json.loads(subprocess.check_output(
         [node_binary(), '-e', code, str(yaml_library())], input=text, text=True,
-        encoding='utf-8', **child_options()))
+        encoding='utf-8', **child_options(detached=True)))
 
 
 def yaml_dump(obj):
     code = "const fs=require('node:fs'),y=require(process.argv[1]);process.stdout.write(y.dump(JSON.parse(fs.readFileSync(0,'utf8')),{lineWidth:-1,noRefs:true}));"
     return subprocess.check_output(
         [node_binary(), '-e', code, str(yaml_library())], input=json.dumps(obj), text=True,
-        encoding='utf-8', **child_options())
+        encoding='utf-8', **child_options(detached=True))
 
 
 def escaped_name(name):
@@ -317,7 +321,7 @@ def node_ipc_api(sock, path, method='GET', body=None, timeout=10):
         input=json.dumps({'socket': sock, 'path': path, 'method': method, 'body': body,
                           'timeout_ms': max(1, int(timeout * 1000))}),
         text=True, encoding='utf-8', capture_output=True, timeout=timeout + 3,
-        **child_options())
+        **child_options(detached=True))
     if result.returncode:
         raise RuntimeError('Mihomo IPC failed: ' + result.stderr.strip()[:160])
     return json.loads(result.stdout)
@@ -359,11 +363,22 @@ def split_windows_commandline(command):
 
 
 def windows_core_commands():
+    process_filter = "Name='mihomo.exe' OR Name='mihomo-alpha.exe' OR Name='mihomo-smart.exe'"
+    try:
+        from _wmi import exec_query
+        fields = exec_query('SELECT CommandLine FROM Win32_Process WHERE ' + process_filter)
+    except (ImportError, OSError):
+        # Fall back to PowerShell on Python builds without a working _wmi module.
+        pass
+    else:
+        return [field.partition('=')[2] for field in fields.split('\0')
+                if field.startswith('CommandLine=')]
+
     command = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-        "$p = @(Get-CimInstance Win32_Process -Filter \"Name='mihomo.exe' OR "
-        "Name='mihomo-alpha.exe' OR Name='mihomo-smart.exe'\" | "
+        f'$p = @(Get-CimInstance Win32_Process -Filter "{process_filter}" | '
         "Select-Object -ExpandProperty CommandLine); ConvertTo-Json -InputObject $p -Compress")
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+    result = subprocess.run(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command],
         capture_output=True, text=True, encoding='utf-8-sig', timeout=15, **child_options())
     if result.returncode:
         raise RuntimeError('Cannot inspect the Windows Mihomo process')
@@ -456,7 +471,7 @@ def apply_rules(excluded, policy, sock):
         core = core_binary()
         validation = subprocess.run([core, '-t', '-d', str(APP / 'work'), '-f', str(candidate)],
                                     capture_output=True, text=True, encoding='utf-8', timeout=20,
-                                    **child_options())
+                                    **child_options(detached=True))
         if validation.returncode:
             raise RuntimeError('Candidate config rejected by core')
         # Refuse to overwrite a concurrent subscription switch/update.
