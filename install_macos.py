@@ -74,11 +74,14 @@ def main(args):
             entry = entries[-1]
         entry.update(name='自动选择健康隔离与恢复', updated=int(time.time() * 1000))
         excluded = {name for name, value in state.get('nodes', {}).items() if value.get('quarantined')}
-        candidate = h.patch_group_block(original[data / 'work/config.yaml'].decode('utf-8-sig'), h.transform(runtime, excluded, policy)['proxy-groups'])
+        transformed = h.transform(runtime, excluded, policy)
+        candidate = h.patch_config_blocks(original[data / 'work/config.yaml'].decode('utf-8-sig'), transformed['proxy-groups'], transformed.get('proxy-providers'))
         candidate_path = h.HOME_DIR / 'candidate.yaml'; h.atomic_write(candidate_path, candidate)
         check = subprocess.run([str(core), '-t', '-d', str(data / 'work'), '-f', str(candidate_path)], capture_output=True, text=True, timeout=45)
         if check.returncode: raise RuntimeError('Mihomo rejected the generated configuration.')
-        files = {health / 'auto_health.py': (HERE / 'auto_health.py').read_text(encoding='utf-8'), health / 'js-yaml.cjs': h.yaml_library().read_text(encoding='utf-8'), health / 'runtime.json': json.dumps(runtime_settings, ensure_ascii=False, indent=2), health / 'policy.json': json.dumps(policy, ensure_ascii=False, indent=2), health / 'state.json': json.dumps(state, ensure_ascii=False, indent=2), health / 'installation.json': json.dumps({'profile_id': current, 'data_dir': str(data), 'installed_at': dt.datetime.now().astimezone().isoformat()}, ensure_ascii=False, indent=2), data / 'override' / (h.OVERRIDE_ID + '.js'): h.render_override(excluded, policy), override_path: h.yaml_dump(overrides), profile_path: h.yaml_dump(profile)}
+        js_yaml_lib = h.yaml_library()
+        files = {health / 'auto_health.py': (HERE / 'auto_health.py').read_text(encoding='utf-8'), health / 'runtime.json': json.dumps(runtime_settings, ensure_ascii=False, indent=2), health / 'policy.json': json.dumps(policy, ensure_ascii=False, indent=2), health / 'state.json': json.dumps(state, ensure_ascii=False, indent=2), health / 'installation.json': json.dumps({'profile_id': current, 'data_dir': str(data), 'installed_at': dt.datetime.now().astimezone().isoformat()}, ensure_ascii=False, indent=2), data / 'work' / h.POOL_FILENAME: h.render_pool(runtime, excluded), data / 'override' / (h.OVERRIDE_ID + '.js'): h.render_override(excluded, policy), override_path: h.yaml_dump(overrides), profile_path: h.yaml_dump(profile)}
+        if js_yaml_lib is not None: files[health / 'js-yaml.cjs'] = js_yaml_lib.read_text(encoding='utf-8')
     plist_path = Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
     files[plist_path] = plist(data, health, sys.executable, policy['interval_seconds'])
     backup = health / 'backups' / ('macos-install-' + dt.datetime.now().strftime('%Y%m%d-%H%M%S')); backup.mkdir(parents=True, exist_ok=True)

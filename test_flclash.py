@@ -142,10 +142,11 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(config['proxies'][0]['name'], 'NO')
         self.assertEqual(config['label'], '2026-01-01')
         self.assertEqual(config['lan-allowed-ips'], ['::/0'])
-        changed = f.patch_groups(text, h.transform(config, ['NO'], h.DEFAULTS)['proxy-groups'])
+        transformed = h.transform(config, ['NO'], h.DEFAULTS)
+        changed = f.patch_config(text, transformed['proxy-groups'], transformed.get('proxy-providers'))
         self.assertTrue(changed.startswith(text.split('proxy-groups:')[0]))
         self.assertTrue(changed.endswith(text.split('dns:', 1)[1]))
-        self.assertEqual(f.load_yaml(changed), h.transform(config, ['NO'], h.DEFAULTS))
+        self.assertEqual(f.load_yaml(changed), transformed)
 
     def test_script_composes_async_existing_main_and_tags_runtime(self):
         previous = 'const main = async c => { c.rules.unshift("DOMAIN,example.test,DIRECT"); return c; };'
@@ -158,7 +159,9 @@ Promise.resolve(vm.runInContext('main(cfg)',ctx)).then(x=>process.stdout.write(J
             input=json.dumps({'code': code, 'config': fixture()}), text=True, encoding='utf-8'))
         self.assertEqual(result[f.OWNER_KEY], 'owner')
         self.assertEqual(result['rules'][0], 'DOMAIN,example.test,DIRECT')
-        self.assertIn('节点', result['proxy-groups'][0]['exclude-filter'])
+        self.assertEqual(result['proxy-groups'][0]['use'], [h.POOL_PROVIDER])
+        self.assertIn('节点', result['proxy-groups'][0]['filter'])
+        self.assertIn(h.POOL_PROVIDER, result['proxy-providers'])
         self.assertEqual(result['proxy-groups'][1], fixture()['proxy-groups'][1])
 
     def test_shared_state_machine_isolates_recovers_and_preserves_manual_nodes(self):
@@ -253,12 +256,28 @@ class RuntimeTests(FlClashFixture):
         self.assertEqual(script.read_bytes(), before_script)
         self.assertEqual(self.client.api.call_count, 2)
 
-    def test_success_changes_only_groups_and_persists_script(self):
-        self.assertTrue(f.apply_rules(self.root, self.installation, self.policy, {'NO'}, self.client, self.before))
+    def test_success_bootstraps_once_then_hot_updates_pool_without_config_reload(self):
+        summary = {}
+        self.assertTrue(f.apply_rules(self.root, self.installation, self.policy, {'NO'}, self.client, self.before, summary=summary))
         result = f.load_yaml((self.root / 'config.yaml').read_text(encoding='utf-8'))
         self.assertEqual(result, h.transform(self.runtime, {'NO'}, self.policy))
+        self.assertTrue(summary['config_reloaded'])
         self.assertEqual(self.client.api.call_args.args[:2], ('/configs?force=false', 'PUT'))
-        self.assertIn('NO', (self.root / 'scripts' / f"{self.installation['script_id']}.js").read_text(encoding='utf-8'))
+        pool = f.load_yaml((self.root / h.POOL_FILENAME).read_text(encoding='utf-8'))
+        self.assertEqual([p['name'] for p in pool['proxies']], ['节点 (A)'])
+
+        # Next quarantine/recovery change updates ONLY the file provider (no PUT /configs!).
+        before = (self.root / 'config.yaml').read_text(encoding='utf-8')
+        self.client.api.reset_mock()
+        self.client.api.side_effect = [{'proxies': {}}, {}, {'proxies': {}}]
+        self.assertTrue(f.apply_rules(self.root, self.installation, self.policy, set(), self.client, before, summary=summary))
+        self.assertTrue(summary['pool_updated'])
+        self.assertFalse(summary['config_reloaded'])
+        calls = [c.args[:2] for c in self.client.api.call_args_list]
+        self.assertIn(('/providers/proxies/' + h.POOL_PROVIDER, 'PUT'), calls)
+        self.assertFalse(any(path.startswith('/configs') for path, *_ in calls))
+        pool = f.load_yaml((self.root / h.POOL_FILENAME).read_text(encoding='utf-8'))
+        self.assertEqual([p['name'] for p in pool['proxies']], ['节点 (A)', 'NO'])
 
     def test_concurrent_profile_switch_prevents_reload(self):
         self.config['currentProfileId'] = 102
@@ -329,8 +348,10 @@ class RuntimeTests(FlClashFixture):
 
     def test_lost_pin_is_repaired_without_reload(self):
         self.save_selections({'Auto': 'NO'})
-        before = f.patch_groups(self.before, h.transform(self.runtime, set(), self.policy)['proxy-groups'])
+        transformed = h.transform(self.runtime, set(), self.policy)
+        before = f.patch_config(self.before, transformed['proxy-groups'], transformed.get('proxy-providers'))
         h.atomic_write(self.root / 'config.yaml', before)
+        h.atomic_write(self.root / h.POOL_FILENAME, f.render_pool(self.runtime, set()))
         self.client.api.side_effect = [{'proxies': {
             'Auto': {'type': 'URLTest', 'fixed': '', 'now': '节点 (A)', 'all': ['节点 (A)', 'NO']}}}, {}]
         self.assertTrue(f.apply_rules(self.root, self.installation, self.policy, set(), self.client, before))
@@ -368,8 +389,10 @@ class RuntimeTests(FlClashFixture):
 
     def test_unpin_without_reload_uses_delete(self):
         self.save_selections({'Auto': ''})
-        before = f.patch_groups(self.before, h.transform(self.runtime, set(), self.policy)['proxy-groups'])
+        transformed = h.transform(self.runtime, set(), self.policy)
+        before = f.patch_config(self.before, transformed['proxy-groups'], transformed.get('proxy-providers'))
         h.atomic_write(self.root / 'config.yaml', before)
+        h.atomic_write(self.root / h.POOL_FILENAME, f.render_pool(self.runtime, set()))
         self.client.api.side_effect = [{'proxies': {
             'Auto': {'type': 'URLTest', 'fixed': 'NO', 'now': 'NO', 'all': ['节点 (A)', 'NO']}}}, {}]
         self.assertTrue(f.apply_rules(self.root, self.installation, self.policy, set(), self.client, before))
@@ -386,11 +409,13 @@ class RuntimeTests(FlClashFixture):
         self.config['currentProfileId'] = 101
         self.write_config(self.config)
         self.client.api.side_effect = [{'version': 'fixture'}, {'proxies': {
-            'Auto': {'all': ['NO', '节点 (A)']}, 'Manual': {}, 'NO': {}, '节点 (A)': {}}}, {'proxies': {}}, {}]
+            'Auto': {'all': ['NO', '节点 (A)']}, 'Manual': {}, 'NO': {}, '节点 (A)': {}}},
+            {'proxies': []}, {'proxies': {}}, {}, {'proxies': {}}]
         with mock.patch.object(f, 'Controller', return_value=self.client), mock.patch.object(h, 'event'):
             f.run_once(self.root)
         status = json.loads((self.home / 'status.json').read_text(encoding='utf-8'))
         self.assertTrue(status['rules_applied'])
+        self.assertTrue(status['config_reloaded'])
         self.assertEqual(status['quarantined_count'], 0)
 
     def test_missing_owner_marker_waits_for_flclash_to_apply(self):

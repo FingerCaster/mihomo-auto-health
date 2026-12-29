@@ -46,8 +46,14 @@ def load_yaml(text):
     return value
 
 
-def patch_groups(text, groups):
-    """Change only the group block, preserving credentials, comments and DNS."""
+def render_pool(config, excluded):
+    yaml = yaml_module()
+    _, entries = h.pool_proxies(config, excluded)
+    return yaml.safe_dump({'proxies': entries}, allow_unicode=True, sort_keys=False, width=100000)
+
+
+def patch_config(text, groups, providers=None):
+    """Change only managed proxy-groups/proxy-providers, preserving credentials, comments and DNS."""
     yaml = yaml_module()
     try:
         root = yaml.compose(text)
@@ -55,19 +61,45 @@ def patch_groups(text, groups):
         raise RuntimeError('Invalid YAML configuration; inspect it locally (contents omitted)') from error
     if not isinstance(root, yaml.MappingNode):
         raise RuntimeError('Expected a YAML mapping')
-    matches = [(i, key, value) for i, (key, value) in enumerate(root.value)
-               if key.value == 'proxy-groups']
-    if len(matches) != 1 or root.flow_style:
+    group_matches = [(i, key, value) for i, (key, value) in enumerate(root.value)
+                     if key.value == 'proxy-groups']
+    if len(group_matches) != 1 or root.flow_style:
         raise RuntimeError('Expected one block-style proxy-groups section')
-    index, key, _ = matches[0]
-    end = root.value[index + 1][0].start_mark.index if index + 1 < len(root.value) else len(text)
-    block = yaml.safe_dump({'proxy-groups': groups}, allow_unicode=True, sort_keys=False, width=100000)
-    result = text[:key.start_mark.index] + block + text[end:]
+    g_index, g_key, _ = group_matches[0]
+    g_start = g_key.start_mark.index
+    g_end = root.value[g_index + 1][0].start_mark.index if g_index + 1 < len(root.value) else len(text)
+    g_block = yaml.safe_dump({'proxy-groups': groups}, allow_unicode=True, sort_keys=False, width=100000)
+
+    edits = [(g_start, g_end, g_block)]
+    if providers is not None:
+        prov_matches = [(i, key, value) for i, (key, value) in enumerate(root.value)
+                        if key.value == 'proxy-providers']
+        if len(prov_matches) > 1:
+            raise RuntimeError('Expected at most one proxy-providers section')
+        p_block = yaml.safe_dump({'proxy-providers': providers}, allow_unicode=True, sort_keys=False, width=100000)
+        if prov_matches:
+            p_index, p_key, _ = prov_matches[0]
+            p_start = p_key.start_mark.index
+            p_end = root.value[p_index + 1][0].start_mark.index if p_index + 1 < len(root.value) else len(text)
+            edits.append((p_start, p_end, p_block))
+        else:
+            edits = [(g_start, g_end, p_block + g_block)]
+
+    result = text
+    for start, end, block in sorted(edits, key=lambda item: item[0], reverse=True):
+        result = result[:start] + block + result[end:]
     expected = load_yaml(text)
     expected['proxy-groups'] = groups
+    if providers is not None:
+        expected['proxy-providers'] = providers
     if load_yaml(result) != expected:
-        raise RuntimeError('Refusing a change outside proxy-groups (check YAML anchors)')
+        raise RuntimeError('Refusing a change outside managed sections (check YAML anchors)')
     return result
+
+
+def patch_groups(text, groups):
+    """Change only the group block, preserving credentials, comments and DNS."""
+    return patch_config(text, groups, None)
 
 
 def read_preferences(data_dir):
@@ -202,6 +234,9 @@ def validate_policy(policy):
             raise RuntimeError('Policy must contain a positive integer: ' + key)
     if not 1 <= policy['probe_workers'] <= 32:
         raise RuntimeError('probe_workers must be between 1 and 32')
+    min_gap = policy.get('min_sample_interval_seconds', 0)
+    if type(min_gap) is not int or min_gap < 0:
+        raise RuntimeError('Policy must contain a non-negative integer: min_sample_interval_seconds')
     if not 0 <= policy['tolerance_ms'] or policy['timeout_ms'] > 60000:
         raise RuntimeError('Invalid tolerance_ms or timeout_ms')
     if max(policy['min_samples'], policy['consecutive_failures'], policy['failed_samples']) > policy['window_size']:
@@ -280,22 +315,34 @@ def binding_active(data_dir, installation):
     return profile['extend_type'] == 'script' and profile['script_id'] == installation['script_id']
 
 
-def apply_rules(data_dir, installation, policy, excluded, controller, before_text):
+def apply_rules(data_dir, installation, policy, excluded, controller, before_text, live_pool=None, summary=None):
     home = data_dir / HEALTH_DIR
     runtime_path = data_dir / 'config.yaml'
+    pool_path = data_dir / h.POOL_FILENAME
     script_path = data_dir / 'scripts' / (str(installation['script_id']) + '.js')
     previous = ''
     previous_id = installation.get('previous_active_script_id')
     if previous_id is not None:
         previous = (data_dir / 'scripts' / (str(previous_id) + '.js')).read_text(encoding='utf-8-sig')
     before_script = script_path.read_bytes()
-    if not before_script.decode('utf-8-sig').startswith(SCRIPT_HEADER):
+    before_script_text = before_script.decode('utf-8-sig')
+    if not before_script_text.startswith(SCRIPT_HEADER):
         raise RuntimeError('Managed script was edited or replaced; reinstall before proceeding')
     generated = render_script(excluded, policy, installation['owner'], previous)
+    script_changed = generated != before_script_text
     before = load_yaml(before_text)
     after = h.transform(before, excluded, policy)
-    changed = after != before
-    replacement = patch_groups(before_text, after['proxy-groups']) if changed else before_text
+    config_changed = after != before
+    active_nodes, pool_entries = h.pool_proxies(before, excluded)
+    pool_text = render_pool(before, excluded)
+    previous_pool = pool_path.read_text(encoding='utf-8-sig') if pool_path.exists() else None
+    pool_file_changed = previous_pool != pool_text
+    expected_pool_names = [p['name'] for p in pool_entries]
+    live_pool_names = ([p.get('name') for p in live_pool if isinstance(p, dict)]
+                       if live_pool is not None else None)
+    provider_out_of_sync = live_pool_names is not None and live_pool_names != expected_pool_names
+    replacement = (patch_config(before_text, after['proxy-groups'], after.get('proxy-providers'))
+                   if config_changed else before_text)
 
     def unchanged():
         return (binding_active(data_dir, installation) and
@@ -311,6 +358,17 @@ def apply_rules(data_dir, installation, policy, excluded, controller, before_tex
         return False
 
     reload_accepted = False
+    def restore_latest(fresh_live=None):
+        if not binding_active(data_dir, installation):
+            return
+        latest = profile_selections(data_dir, installation['profile_id'])
+        restored = dict(selections)
+        for name, (kind, selected) in restored.items():
+            if latest.get(name) != persisted.get(name):
+                # Respect a GUI choice/unpin made while the update was running.
+                restored[name] = (kind, latest.get(name, ''))
+        restore_selections(controller, restored, fresh_live)
+
     def reload(payload):
         nonlocal reload_accepted
         # force=false replaces groups without starting listeners that the user
@@ -318,23 +376,26 @@ def apply_rules(data_dir, installation, policy, excluded, controller, before_tex
         # automatic-group pins itself, with store-selected disabled.
         controller.api('/configs?force=false', 'PUT', {'payload': payload}, timeout=30)
         reload_accepted = True
-        if not binding_active(data_dir, installation):
+        restore_latest()
+
+    def restore_pool_file():
+        if not pool_file_changed:
             return
-        latest = profile_selections(data_dir, installation['profile_id'])
-        restored = dict(selections)
-        for name, (kind, selected) in restored.items():
-            if latest.get(name) != persisted.get(name):
-                # Respect a GUI choice/unpin made while the reload was running.
-                restored[name] = (kind, latest.get(name, ''))
-        restore_selections(controller, restored)
+        if previous_pool is None:
+            pool_path.unlink(missing_ok=True)
+        else:
+            h.atomic_write(pool_path, previous_pool)
 
     # PUT /configs parses the complete candidate before applying it. FlClashCore
     # is an RPC host, not the standalone `mihomo -t` executable.
-    if changed:
+    if config_changed:
         h.atomic_write(home / 'candidate.yaml', replacement)
+        if pool_file_changed:
+            h.atomic_write(pool_path, pool_text)
         try:
             reload(replacement)
         except Exception as error:
+            restore_pool_file()
             # A rejected config was never applied. A lost response is ambiguous;
             # restore the previous payload only while the same binding is live.
             if (reload_accepted or not isinstance(error, ControllerError)) and unchanged():
@@ -346,22 +407,58 @@ def apply_rules(data_dir, installation, policy, excluded, controller, before_tex
         if not unchanged():
             h.event('defer_concurrent_profile_update')
             return False
-    else:
-        # Also repair pins lost by an older agent without forcing a reload.
-        restore_selections(controller, selections, live)
+        try:
+            if script_changed:
+                h.atomic_write(script_path, generated)
+            h.atomic_write(runtime_path, replacement)
+        except Exception:
+            if script_changed:
+                h.atomic_write(script_path, before_script)
+            restore_pool_file()
+            if (binding_active(data_dir, installation) and
+                    runtime_path.read_text(encoding='utf-8-sig') == before_text):
+                reload(before_text)
+            raise
+        if summary is not None:
+            summary.update(pool_updated=True, config_reloaded=True)
+        h.event('rules_applied', mode='config_reload', quarantined=len(excluded), active=len(active_nodes))
+        return True
+
+    if pool_file_changed or provider_out_of_sync:
+        if pool_file_changed:
+            h.atomic_write(pool_path, pool_text)
+        provider_path = '/providers/proxies/' + urllib.parse.quote(h.POOL_PROVIDER, safe='')
+        try:
+            controller.api(provider_path, 'PUT', timeout=15)
+        except Exception:
+            restore_pool_file()
+            if pool_file_changed and previous_pool is not None and unchanged():
+                try:
+                    controller.api(provider_path, 'PUT', timeout=15)
+                except Exception:
+                    pass
+            raise
+        h.refresh_quarantined_groups(controller.api, before, live, excluded)
+        restore_latest()
         if not unchanged():
             h.event('defer_concurrent_profile_update')
             return False
-    try:
+        if script_changed:
+            h.atomic_write(script_path, generated)
+        if summary is not None:
+            summary.update(pool_updated=True, config_reloaded=False)
+        h.event('pool_updated', quarantined=len(excluded), active=len(active_nodes))
+        return True
+
+    # Also repair pins lost by an older agent without forcing a reload.
+    restore_selections(controller, selections, live)
+    if not unchanged():
+        h.event('defer_concurrent_profile_update')
+        return False
+    if script_changed:
         h.atomic_write(script_path, generated)
-        if changed:
-            h.atomic_write(runtime_path, replacement)
-    except Exception:
-        h.atomic_write(script_path, before_script)
-        if (changed and binding_active(data_dir, installation) and
-                runtime_path.read_text(encoding='utf-8-sig') == before_text):
-            reload(before_text)
-        raise
+    if summary is not None:
+        summary.update(pool_updated=False, config_reloaded=False)
     return True
 
 
@@ -406,17 +503,21 @@ def run_once(data_dir, force_probe=False):
         any(g['name'] not in proxies for g in runtime['proxy-groups'])):
         status('runtime_mismatch')
         return
+    live_pool = h.fetch_pool_proxies(controller.api)
     state_path = home / 'state.json'
     state = json.loads(state_path.read_text(encoding='utf-8'))
     if state.get('profile_id') != policy['profile_id']:
         raise RuntimeError('State belongs to a different profile')
     excluded, due = h.evaluate_health(runtime, proxies, state, policy,
-        lambda name: controller.probe(name, policy), force_probe)
+        lambda name: controller.probe(name, policy), force_probe, pool_proxies=live_pool)
     h.atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2))
-    applied = apply_rules(data_dir, installation, policy, excluded, controller, before_text)
+    summary = {'pool_updated': False, 'config_reloaded': False}
+    applied = apply_rules(data_dir, installation, policy, excluded, controller, before_text,
+                          live_pool=live_pool, summary=summary)
     snapshot = dict(updated_at=dt.datetime.now().isoformat(timespec='seconds'),
         client='flclash', profile_id=policy['profile_id'], event='cycle_complete',
         quarantined_count=len(excluded), recovery_probes=due, rules_applied=applied,
+        pool_updated=summary['pool_updated'], config_reloaded=summary['config_reloaded'],
         recovering={n: e.get('recovery_streak', 0) for n, e in state['nodes'].items()
                     if n in excluded and e.get('recovery_streak', 0)})
     h.atomic_write(home / 'status.json', json.dumps(snapshot, ensure_ascii=False, indent=2))
@@ -431,8 +532,7 @@ def main():
     args = parser.parse_args()
     h.HOME_DIR = args.data_dir / HEALTH_DIR
     if args.log_file:
-        args.log_file.parent.mkdir(parents=True, exist_ok=True)
-        sys.stdout = sys.stderr = args.log_file.open('a', encoding='utf-8', buffering=1)
+        sys.stdout = sys.stderr = h.open_log(args.log_file)
     with h.process_lock() as acquired:
         if not acquired:
             return 0

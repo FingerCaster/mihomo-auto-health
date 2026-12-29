@@ -59,9 +59,10 @@ Get-ScheduledTask -TaskName $installation.task_name | Get-ScheduledTaskInfo
 
 便携版请把 `$data` 设置为安装时使用的 `-DataDir`。
 
-- `updated_at` 应随每轮任务更新；`rules_applied: true` 表示规则已应用。
+- `updated_at` 应随每轮任务更新；`rules_applied: true` 表示本轮已完成同步。
+- `pool_updated: true` 且 `config_reloaded: false` 表示通过本地 `work\auto-health-pool.yaml` 进行了内存级热更新（不断流、不重启端口/TUN）；仅在首次升级迁移或修改 `policy.json` 参数时 `config_reloaded` 会为 `true`。
 - `quarantined_count` 是当前隔离节点数，为 0 也可能正常。
-- `quarantine` 和 `recover` 日志事件分别表示隔离和恢复。
+- `quarantine`、`recover` 和 `pool_updated` 日志事件分别表示隔离、恢复和节点池热更新（`agent.log` 超过 5 MB 时会自动轮转为 `agent.log.1`）。
 - `inactive_profile` 表示当前选中的不是安装时绑定的订阅。
 - `core_not_running` 表示未找到对应配置的 Mihomo 内核，请检查应用是否启动、目录和账户是否一致。
 - `cycle_error` 表示检测时发生错误，后面会记录错误类型和信息。

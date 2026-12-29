@@ -208,21 +208,27 @@ def main(args):
         if h.find_core():
             raise RuntimeError('A core is still running for this data directory. Fully exit Clash Party before installation.')
         candidate = h.HOME_DIR / 'candidate.yaml'
-        h.atomic_write(candidate, h.patch_group_block(original[data / 'work/config.yaml'].decode('utf-8-sig'), h.transform(runtime, excluded, policy)['proxy-groups']))
+        transformed = h.transform(runtime, excluded, policy)
+        h.atomic_write(candidate, h.patch_config_blocks(
+            original[data / 'work/config.yaml'].decode('utf-8-sig'),
+            transformed['proxy-groups'], transformed.get('proxy-providers')))
         test = subprocess.run([str(core), '-t', '-d', str(data / 'work'), '-f', str(candidate)],
                               capture_output=True, timeout=45, **h.child_options())
         if test.returncode:
             raise RuntimeError('Mihomo rejected the candidate configuration; no profile files were changed.')
+        js_yaml_lib = h.yaml_library()
         files = {
             live_home / 'auto_health.py': (HERE / 'auto_health.py').read_text(encoding='utf-8'),
-            live_home / 'js-yaml.cjs': h.yaml_library().read_text(encoding='utf-8'),
             live_home / 'runtime.json': json.dumps(runtime_settings, ensure_ascii=False, indent=2),
             live_home / 'policy.json': json.dumps(policy, ensure_ascii=False, indent=2),
             live_home / 'state.json': json.dumps(state, ensure_ascii=False, indent=2),
+            data / 'work' / h.POOL_FILENAME: h.render_pool(runtime, excluded),
             data / 'override' / (h.OVERRIDE_ID + '.js'): h.render_override(excluded, policy),
             override_path: h.yaml_dump(overrides), profile_path: h.yaml_dump(profile),
             live_home / 'windows-installation.json': json.dumps(dict(report, installed_at=dt.datetime.now().astimezone().isoformat()), ensure_ascii=False, indent=2),
         }
+        if js_yaml_lib is not None:
+            files[live_home / 'js-yaml.cjs'] = js_yaml_lib.read_text(encoding='utf-8')
     h.APP, h.HOME_DIR = data, live_home
     with h.process_lock() as acquired:
         if not acquired:

@@ -103,6 +103,7 @@ def prepare(data_dir):
     installation['installed_at'] = dt.datetime.now().astimezone().isoformat()
     preferences['flutter.config'] = json.dumps(config, ensure_ascii=False)
     files = {data_dir / 'shared_preferences.json': dumps(preferences),
+             data_dir / h.POOL_FILENAME: f.render_pool(runtime, excluded),
              script_path: f.render_script(excluded, policy, installation['owner'], previous),
              home / 'policy.json': dumps(policy), home / 'state.json': dumps(state),
              home / 'installation.json': dumps(installation)}
@@ -232,6 +233,7 @@ def uninstall(data_dir):
         raise RuntimeError('Managed script was replaced; refusing to delete user edits')
     installation['uninstalled'] = True
     files = {data_dir / 'shared_preferences.json': dumps(preferences),
+             data_dir / h.POOL_FILENAME: None,
              home / 'installation.json': dumps(installation), script_path: None}
     expected = {path: path.read_bytes() if path.exists() else None for path in files}
     expected[data_dir / 'shared_preferences.json'] = raw
